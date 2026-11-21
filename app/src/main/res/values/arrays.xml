@@ -1,0 +1,5 @@
+<resources>
+    <string-array name="xposed_scope">
+        <item>system</item>
+    </string-array>
+</resources>
