@@ -1,12 +1,19 @@
 package com.lunarstar.qprowifi5ghz;
 
 import android.net.wifi.ScanResult;
+import android.net.wifi.WifiConfiguration;
 import android.util.Log;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -18,8 +25,15 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
 public class HookEntry implements IXposedHookLoadPackage {
     private static final String TAG = "QProWiFi5GHz";
     private static final int MIN_HIGH_BAND_RSSI_DBM = -75;
+    private static final int MAX_FIRMWARE_BLOCKLIST_SIZE = 16;
+
+    private static final ConcurrentHashMap<String, Set<String>> suppressed24GhzBySsid =
+            new ConcurrentHashMap<>();
+    private static final Set<String> knownSavedSsids = ConcurrentHashMap.newKeySet();
+
     private static volatile XSharedPreferences prefs;
-    private static volatile boolean wifiSelectorHooked = false;
+    private static volatile String lastConnectedSsid = null;
+    private static volatile boolean wifiHooksInstalled = false;
 
     private static void log(String msg) {
         Log.i(TAG, msg);
@@ -49,7 +63,7 @@ public class HookEntry implements IXposedHookLoadPackage {
         }
 
         log("Target process detected: " + lpparam.packageName + " (system_server)");
-        if (tryHookWifiNetworkSelector(lpparam.classLoader)) {
+        if (tryInstallWifiHooks(lpparam.classLoader)) {
             return;
         }
 
@@ -64,14 +78,14 @@ public class HookEntry implements IXposedHookLoadPackage {
                     String.class, String.class, new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                            if (wifiSelectorHooked) {
+                            if (wifiHooksInstalled) {
                                 return;
                             }
                             String className = (String) param.args[0];
                             if (className != null && className.contains("WifiService")) {
                                 Object service = param.getResult();
                                 if (service != null) {
-                                    tryHookWifiNetworkSelector(service.getClass().getClassLoader());
+                                    tryInstallWifiHooks(service.getClass().getClassLoader());
                                 }
                             }
                         }
@@ -82,16 +96,18 @@ public class HookEntry implements IXposedHookLoadPackage {
         }
     }
 
-    private static boolean tryHookWifiNetworkSelector(ClassLoader classLoader) {
-        if (wifiSelectorHooked || classLoader == null) {
-            return wifiSelectorHooked;
+    private static boolean tryInstallWifiHooks(ClassLoader classLoader) {
+        if (wifiHooksInstalled || classLoader == null) {
+            return wifiHooksInstalled;
         }
+
+        Class<?> selectorCls = XposedHelpers.findClassIfExists(
+                "com.android.server.wifi.WifiNetworkSelector", classLoader);
+        if (selectorCls == null) {
+            return false;
+        }
+
         try {
-            Class<?> selectorCls = XposedHelpers.findClassIfExists(
-                    "com.android.server.wifi.WifiNetworkSelector", classLoader);
-            if (selectorCls == null) {
-                return false;
-            }
             XposedHelpers.findAndHookMethod(selectorCls, "filterScanResults",
                     List.class, Set.class, List.class, new XC_MethodHook() {
                         @Override
@@ -99,43 +115,271 @@ public class HookEntry implements IXposedHookLoadPackage {
                             if (!isEnabled()) {
                                 return;
                             }
+                            List<?> rawScanDetails = (List<?>) param.args[0];
                             List<?> filtered = (List<?>) param.getResult();
                             List<?> connectable = (List<?>) param.args[2];
-                            filterOut24GhzWhenHighBandExists(filtered, connectable);
+                            filterOut24GhzWhenHighBandExists(rawScanDetails, filtered, connectable);
                         }
                     });
-            wifiSelectorHooked = true;
+            wifiHooksInstalled = true;
             log("Successfully hooked WifiNetworkSelector.filterScanResults() for 5GHz/6GHz STA preference");
-            return true;
         } catch (Throwable t) {
             log("Error hooking WifiNetworkSelector: " + t.getMessage());
             return false;
         }
+
+        installConnectToNetworkHook(classLoader);
+        installBlocklistMonitorHook(classLoader);
+        installConfigureRoamingHook(classLoader);
+        return true;
     }
 
-    private static void filterOut24GhzWhenHighBandExists(List<?> filtered, List<?> connectable) {
-        if (filtered == null || filtered.isEmpty()) {
+    @SuppressWarnings("deprecation")
+    private static void installConnectToNetworkHook(ClassLoader classLoader) {
+        try {
+            Class<?> wifiNativeCls = XposedHelpers.findClassIfExists(
+                    "com.android.server.wifi.WifiNative", classLoader);
+            if (wifiNativeCls == null) {
+                log("Warning: WifiNative not found for connectToNetwork hook");
+                return;
+            }
+            XposedHelpers.findAndHookMethod(wifiNativeCls, "connectToNetwork",
+                    String.class, WifiConfiguration.class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                            WifiConfiguration config = (WifiConfiguration) param.args[1];
+                            if (config != null && config.SSID != null) {
+                                String ssid = stripQuotes(config.SSID);
+                                if (!ssid.isEmpty()) {
+                                    lastConnectedSsid = ssid;
+                                    knownSavedSsids.add(ssid);
+                                }
+                            }
+                        }
+                    });
+            log("Successfully hooked WifiNative.connectToNetwork() to track active SSID");
+        } catch (Throwable t) {
+            log("Warning: Error hooking WifiNative.connectToNetwork(): " + t.getMessage());
+        }
+    }
+
+    private static void installBlocklistMonitorHook(ClassLoader classLoader) {
+        try {
+            Class<?> blocklistCls = XposedHelpers.findClassIfExists(
+                    "com.android.server.wifi.WifiBlocklistMonitor", classLoader);
+            if (blocklistCls == null) {
+                log("Warning: WifiBlocklistMonitor not found");
+                return;
+            }
+            XposedHelpers.findAndHookMethod(blocklistCls, "updateAndGetBssidBlocklist",
+                    new XC_MethodHook() {
+                        @SuppressWarnings("unchecked")
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                            if (!isEnabled()) {
+                                return;
+                            }
+                            Set<String> extra = collectBlocklistBssids(null, MAX_FIRMWARE_BLOCKLIST_SIZE);
+                            if (extra.isEmpty()) {
+                                return;
+                            }
+                            Set<String> existing = (Set<String>) param.getResult();
+                            Set<String> merged = existing != null ? new HashSet<>(existing) : new HashSet<>();
+                            int added = 0;
+                            for (String bssid : extra) {
+                                if (merged.add(bssid)) {
+                                    added++;
+                                }
+                            }
+                            if (added > 0) {
+                                param.setResult(merged);
+                            }
+                        }
+                    });
+            log("Successfully hooked WifiBlocklistMonitor.updateAndGetBssidBlocklist()");
+        } catch (Throwable t) {
+            log("Warning: Error hooking WifiBlocklistMonitor.updateAndGetBssidBlocklist(): " + t.getMessage());
+        }
+    }
+
+    private static void installConfigureRoamingHook(ClassLoader classLoader) {
+        try {
+            Class<?> wifiNativeCls = XposedHelpers.findClassIfExists(
+                    "com.android.server.wifi.WifiNative", classLoader);
+            Class<?> roamingConfigCls = XposedHelpers.findClassIfExists(
+                    "com.android.server.wifi.WifiNative$RoamingConfig", classLoader);
+            if (wifiNativeCls == null || roamingConfigCls == null) {
+                log("Warning: WifiNative or WifiNative$RoamingConfig not found");
+                return;
+            }
+            XposedHelpers.findAndHookMethod(wifiNativeCls, "configureRoaming",
+                    String.class, roamingConfigCls, new XC_MethodHook() {
+                        @SuppressWarnings("unchecked")
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                            if (!isEnabled()) {
+                                return;
+                            }
+                            Object roamingConfig = param.args[1];
+                            if (roamingConfig == null) {
+                                return;
+                            }
+                            ArrayList<String> allowlistSsids = (ArrayList<String>) XposedHelpers
+                                    .getObjectField(roamingConfig, "allowlistSsids");
+                            ArrayList<String> blocklistBssids = (ArrayList<String>) XposedHelpers
+                                    .getObjectField(roamingConfig, "blocklistBssids");
+                            if (blocklistBssids == null) {
+                                blocklistBssids = new ArrayList<>();
+                                XposedHelpers.setObjectField(roamingConfig, "blocklistBssids", blocklistBssids);
+                            }
+
+                            Set<String> existingLower = new HashSet<>();
+                            for (String b : blocklistBssids) {
+                                if (b != null) {
+                                    existingLower.add(b.toLowerCase(Locale.US));
+                                }
+                            }
+
+                            Set<String> candidates = collectBlocklistBssids(
+                                    allowlistSsids, MAX_FIRMWARE_BLOCKLIST_SIZE);
+                            List<String> injected = new ArrayList<>();
+                            for (String bssid : candidates) {
+                                if (blocklistBssids.size() >= MAX_FIRMWARE_BLOCKLIST_SIZE) {
+                                    break;
+                                }
+                                if (!existingLower.contains(bssid)) {
+                                    blocklistBssids.add(bssid);
+                                    existingLower.add(bssid);
+                                    injected.add(bssid);
+                                }
+                            }
+                            if (!injected.isEmpty()) {
+                                String iface = (String) param.args[0];
+                                log("Injected " + injected.size()
+                                        + " 2.4GHz BSSID(s) into firmware roaming blocklist for "
+                                        + iface + ": " + injected);
+                            }
+                        }
+                    });
+            log("Successfully hooked WifiNative.configureRoaming() for firmware roaming blocklist");
+        } catch (Throwable t) {
+            log("Warning: Error hooking WifiNative.configureRoaming(): " + t.getMessage());
+        }
+    }
+
+    private static void filterOut24GhzWhenHighBandExists(
+            List<?> rawScanDetails, List<?> filtered, List<?> connectable) {
+        List<?> source = (rawScanDetails != null && !rawScanDetails.isEmpty()) ? rawScanDetails : filtered;
+        if (source == null || source.isEmpty()) {
             return;
         }
+
+        recordKnownSsids(filtered);
+        recordKnownSsids(connectable);
+
         boolean requireStrong = isRequireStrongSignal();
+        Set<String> seenSsids = new HashSet<>();
         Set<String> highBandSsids = new HashSet<>();
-        for (Object detail : filtered) {
+        Map<String, Set<String>> twoFourBssidsBySsid = new HashMap<>();
+
+        for (Object detail : source) {
             ScanResult sr = getScanResult(detail);
-            if (sr != null && sr.SSID != null && !sr.SSID.isEmpty() && sr.frequency >= 4900
-                    && (!requireStrong || sr.level >= MIN_HIGH_BAND_RSSI_DBM)) {
-                highBandSsids.add(sr.SSID);
+            if (sr == null || sr.SSID == null || sr.SSID.isEmpty()) {
+                continue;
+            }
+            seenSsids.add(sr.SSID);
+            if (sr.frequency >= 4900) {
+                if (!requireStrong || sr.level >= MIN_HIGH_BAND_RSSI_DBM) {
+                    highBandSsids.add(sr.SSID);
+                }
+            } else if (sr.frequency > 0 && sr.BSSID != null && !sr.BSSID.isEmpty()) {
+                twoFourBssidsBySsid
+                        .computeIfAbsent(sr.SSID, k -> new LinkedHashSet<>())
+                        .add(sr.BSSID.toLowerCase(Locale.US));
             }
         }
+
+        for (String ssid : seenSsids) {
+            Set<String> twoFourBssids = twoFourBssidsBySsid.get(ssid);
+            if (highBandSsids.contains(ssid) && twoFourBssids != null && !twoFourBssids.isEmpty()) {
+                suppressed24GhzBySsid.put(ssid, new LinkedHashSet<>(twoFourBssids));
+            } else {
+                suppressed24GhzBySsid.remove(ssid);
+            }
+        }
+
         if (highBandSsids.isEmpty()) {
             return;
         }
-        int removed = remove24GhzEntries(filtered, highBandSsids);
+
+        int removed = 0;
+        if (filtered != null) {
+            removed += remove24GhzEntries(filtered, highBandSsids);
+        }
         if (connectable != null) {
             remove24GhzEntries(connectable, highBandSsids);
         }
         if (removed > 0) {
             log("Filtered out " + removed + " 2.4GHz BSSID(s) for SSIDs with 5GHz/6GHz available");
         }
+    }
+
+    private static void recordKnownSsids(List<?> list) {
+        if (list == null) {
+            return;
+        }
+        for (Object detail : list) {
+            ScanResult sr = getScanResult(detail);
+            if (sr != null && sr.SSID != null && !sr.SSID.isEmpty()) {
+                knownSavedSsids.add(sr.SSID);
+            }
+        }
+    }
+
+    private static Set<String> collectBlocklistBssids(List<String> allowlistSsids, int maxCount) {
+        Set<String> result = new LinkedHashSet<>();
+        addBssidsForSsid(lastConnectedSsid, result, maxCount);
+        if (allowlistSsids != null) {
+            for (String rawSsid : allowlistSsids) {
+                if (result.size() >= maxCount) {
+                    break;
+                }
+                addBssidsForSsid(stripQuotes(rawSsid), result, maxCount);
+            }
+        }
+        for (String ssid : knownSavedSsids) {
+            if (result.size() >= maxCount) {
+                break;
+            }
+            addBssidsForSsid(ssid, result, maxCount);
+        }
+        return result;
+    }
+
+    private static void addBssidsForSsid(String ssid, Set<String> dest, int maxCount) {
+        if (ssid == null || ssid.isEmpty() || dest.size() >= maxCount) {
+            return;
+        }
+        Set<String> bssids = suppressed24GhzBySsid.get(ssid);
+        if (bssids == null) {
+            return;
+        }
+        for (String bssid : bssids) {
+            if (dest.size() >= maxCount) {
+                break;
+            }
+            dest.add(bssid);
+        }
+    }
+
+    private static String stripQuotes(String s) {
+        if (s == null) {
+            return "";
+        }
+        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+            return s.substring(1, s.length() - 1);
+        }
+        return s;
     }
 
     private static int remove24GhzEntries(List<?> list, Set<String> highBandSsids) {
