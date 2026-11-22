@@ -2,6 +2,8 @@
 
 An Xposed / Vector module for the Meta Quest Pro (`seacliff`) that stops the headset's Wi-Fi (STA) from falling back to 2.4GHz on shared-SSID routers when a usable 5GHz or 6GHz BSSID is available.
 
+> Tested on Meta Quest Pro (`seacliff`) running Meta firmware v2.6 (206) with Singularity temp root / Vector.
+
 ## Why this exists
 
 When a router uses Band Steering / Smart Connect (a single shared SSID across 2.4GHz, 5GHz, and/or 6GHz), Android's `WifiNetworkSelector` frequently picks 2.4GHz if it appears first in scan results or has higher RSSI through walls.
