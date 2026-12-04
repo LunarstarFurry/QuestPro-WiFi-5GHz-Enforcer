@@ -13,9 +13,10 @@ When a router uses Band Steering / Smart Connect (a single shared SSID across 2.
 The module hooks `system_server` (`system` scope) via Vector (Xposed):
 1. Catches the `com.android.wifi` APEX `ClassLoader` via `SystemServiceManager.startServiceFromJar()` when `WifiService` starts.
 2. Hooks `WifiNetworkSelector.filterScanResults(List, Set, List)` and removes 2.4GHz (`< 4900 MHz`) BSSIDs whenever a 5GHz or 6GHz (`>= 4900 MHz`) BSSID exists for the same SSID.
-3. Hooks `WifiBlocklistMonitor.updateAndGetBssidBlocklist()` and `WifiNative.configureRoaming(String, WifiNative$RoamingConfig)` to inject those suppressed 2.4GHz BSSIDs into the Wi-Fi chip's firmware roaming `bssidBlocklist`, stopping the chip firmware from roaming down to 2.4GHz while asleep or idle.
-4. By default, requires the 5GHz/6GHz BSSID to be `-75 dBm` or stronger (`Require Strong 5GHz/6GHz Signal`) so weak edge signals still allow 2.4GHz fallback and immediately unblock 2.4GHz if you move out of 5GHz/6GHz range.
-5. Leaves 2.4GHz-only networks untouched.
+3. Hooks `WifiConnectivityHelper.isFirmwareRoamingSupported()` to force BSSID pinning in `wpa_supplicant` (preventing sleep-time / 802.11v Band Steering roams down to 2.4GHz) and re-enable framework roaming scans, alongside `WifiBlocklistMonitor` / `WifiNative.configureRoaming()`.
+4. Hooks `WifiNetworkSelector.isNetworkSufficient(WifiInfo)` so if the headset ever lands on 2.4GHz while a strong 5GHz/6GHz BSSID is available for the same SSID, Android automatically roams back to 5GHz/6GHz.
+5. By default, requires the 5GHz/6GHz BSSID to be `-75 dBm` or stronger (`Require Strong 5GHz/6GHz Signal`) so weak edge signals still allow 2.4GHz fallback and immediately unblock 2.4GHz if you move out of 5GHz/6GHz range.
+6. Leaves 2.4GHz-only networks untouched.
 
 ## Settings UI
 

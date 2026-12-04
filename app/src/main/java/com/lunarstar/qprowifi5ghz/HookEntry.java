@@ -2,6 +2,7 @@ package com.lunarstar.qprowifi5ghz;
 
 import android.net.wifi.ScanResult;
 import android.net.wifi.WifiConfiguration;
+import android.net.wifi.WifiInfo;
 import android.util.Log;
 
 import java.util.ArrayList;
@@ -131,7 +132,63 @@ public class HookEntry implements IXposedHookLoadPackage {
         installConnectToNetworkHook(classLoader);
         installBlocklistMonitorHook(classLoader);
         installConfigureRoamingHook(classLoader);
+        installFirmwareRoamingDisableHook(classLoader);
+        installNetworkSufficiencyHook(classLoader);
         return true;
+    }
+
+    private static void installFirmwareRoamingDisableHook(ClassLoader classLoader) {
+        try {
+            Class<?> helperCls = XposedHelpers.findClassIfExists(
+                    "com.android.server.wifi.WifiConnectivityHelper", classLoader);
+            if (helperCls == null) {
+                log("Warning: WifiConnectivityHelper not found");
+                return;
+            }
+            XposedHelpers.findAndHookMethod(helperCls, "isFirmwareRoamingSupported",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                            if (isEnabled()) {
+                                param.setResult(false);
+                            }
+                        }
+                    });
+            log("Successfully hooked WifiConnectivityHelper.isFirmwareRoamingSupported() for BSSID pinning & framework roaming");
+        } catch (Throwable t) {
+            log("Warning: Error hooking WifiConnectivityHelper.isFirmwareRoamingSupported(): " + t.getMessage());
+        }
+    }
+
+    private static void installNetworkSufficiencyHook(ClassLoader classLoader) {
+        try {
+            Class<?> selectorCls = XposedHelpers.findClassIfExists(
+                    "com.android.server.wifi.WifiNetworkSelector", classLoader);
+            if (selectorCls == null) {
+                return;
+            }
+            XposedHelpers.findAndHookMethod(selectorCls, "isNetworkSufficient",
+                    WifiInfo.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                            if (!isEnabled() || !Boolean.TRUE.equals(param.getResult())) {
+                                return;
+                            }
+                            WifiInfo info = (WifiInfo) param.args[0];
+                            if (info != null && info.getFrequency() > 0 && info.getFrequency() < 4900) {
+                                String ssid = stripQuotes(info.getSSID());
+                                if (!ssid.isEmpty() && suppressed24GhzBySsid.containsKey(ssid)) {
+                                    log("Current 2.4GHz connection (" + info.getFrequency() + "MHz) for "
+                                            + ssid + " marked insufficient -> triggering 5GHz/6GHz roam");
+                                    param.setResult(false);
+                                }
+                            }
+                        }
+                    });
+            log("Successfully hooked WifiNetworkSelector.isNetworkSufficient() to recover from 2.4GHz");
+        } catch (Throwable t) {
+            log("Warning: Error hooking WifiNetworkSelector.isNetworkSufficient(): " + t.getMessage());
+        }
     }
 
     @SuppressWarnings("deprecation")
