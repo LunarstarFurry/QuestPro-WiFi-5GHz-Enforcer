@@ -23,6 +23,7 @@ The module hooks `system_server` (`system` scope) via Vector (Xposed):
 Open **Quest Pro Wi-Fi 5GHz Enforcer** from your app launcher or Vector's module settings icon to view live headset STA status (frequency, band, link speed, RSSI) and toggle:
 - **Prefer 5GHz/6GHz Headset Wi-Fi (STA)** (default: On)
 - **Require Strong 5GHz/6GHz Signal (>= -75 dBm)** (default: On)
+- **Ignore 6GHz (Prefer 5GHz Only)** (default: Off) — hides 6GHz BSSIDs when a 5GHz BSSID exists for the same SSID (6GHz-only networks still connect).
 
 ## Safety
 
@@ -35,15 +36,14 @@ Open **Quest Pro Wi-Fi 5GHz Enforcer** from your app launcher or Vector's module
    ```bash
    adb install -r QuestPro-WiFi-5GHz-Enforcer.apk
    ```
-2. Add `system` scope in Vector / LSPosed:
-   ```bash
-   adb shell su -c "/data/adb/lspd/cli scope add com.lunarstar.qprowifi5ghz system/0"
-   ```
-3. Enable module:
-   ```bash
-   adb shell su -c "/data/adb/lspd/cli modules enable com.lunarstar.qprowifi5ghz"
-   ```
-4. Reboot and re-apply Singularity temp root (which performs a soft-reboot so `system_server` loads Vector).
+2. Enable the module in **Vector**:
+   - **Via Vector UI:** Open **Vector → Modules → Quest Pro Wi-Fi 5GHz Enforcer**, enable it, and make sure **System Framework (`system`)** is checked (auto-recommended).
+   - **Or via ADB CLI:**
+     ```bash
+     adb shell su -c "/data/adb/lspd/cli scope add com.lunarstar.qprowifi5ghz system/0"
+     adb shell su -c "/data/adb/lspd/cli modules enable com.lunarstar.qprowifi5ghz"
+     ```
+3. Reboot and re-apply Singularity temp root (which performs a soft-reboot so `system_server` loads Vector).
 
 ## Verification
 

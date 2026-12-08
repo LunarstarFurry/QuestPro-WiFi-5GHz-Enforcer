@@ -74,6 +74,12 @@ public class SettingsActivity extends Activity {
                 Prefs.KEY_REQUIRE_STRONG_SIGNAL,
                 true);
 
+        addToggle(root,
+                "Ignore 6GHz (Prefer 5GHz Only)",
+                "Hides 6GHz BSSIDs when a 5GHz BSSID exists for the same SSID (6GHz-only networks still connect).",
+                Prefs.KEY_IGNORE_6GHZ,
+                false);
+
         scroll.addView(root);
         setContentView(scroll);
 

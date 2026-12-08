@@ -57,6 +57,21 @@ public class HookEntry implements IXposedHookLoadPackage {
         return getPrefs().getBoolean(Prefs.KEY_REQUIRE_STRONG_SIGNAL, true);
     }
 
+    private static boolean isIgnore6Ghz() {
+        return getPrefs().getBoolean(Prefs.KEY_IGNORE_6GHZ, false);
+    }
+
+    private static boolean isPreferredBand(int freq, boolean ignore6Ghz) {
+        if (ignore6Ghz) {
+            return freq >= 4900 && freq < 5925;
+        }
+        return freq >= 4900;
+    }
+
+    private static boolean isSuppressedBand(int freq, boolean ignore6Ghz) {
+        return freq > 0 && !isPreferredBand(freq, ignore6Ghz);
+    }
+
     @Override
     public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
         if (!"android".equals(lpparam.packageName) && !"system".equals(lpparam.packageName)) {
@@ -175,11 +190,13 @@ public class HookEntry implements IXposedHookLoadPackage {
                                 return;
                             }
                             WifiInfo info = (WifiInfo) param.args[0];
-                            if (info != null && info.getFrequency() > 0 && info.getFrequency() < 4900) {
+                            boolean ignore6Ghz = isIgnore6Ghz();
+                            if (info != null && isSuppressedBand(info.getFrequency(), ignore6Ghz)) {
                                 String ssid = stripQuotes(info.getSSID());
                                 if (!ssid.isEmpty() && suppressed24GhzBySsid.containsKey(ssid)) {
-                                    log("Current 2.4GHz connection (" + info.getFrequency() + "MHz) for "
-                                            + ssid + " marked insufficient -> triggering 5GHz/6GHz roam");
+                                    String band = info.getFrequency() >= 5925 ? "6GHz" : "2.4GHz";
+                                    log("Current " + band + " connection (" + info.getFrequency() + "MHz) for "
+                                            + ssid + " marked insufficient -> triggering 5GHz roam");
                                     param.setResult(false);
                                 }
                             }
@@ -335,9 +352,10 @@ public class HookEntry implements IXposedHookLoadPackage {
         recordKnownSsids(connectable);
 
         boolean requireStrong = isRequireStrongSignal();
+        boolean ignore6Ghz = isIgnore6Ghz();
         Set<String> seenSsids = new HashSet<>();
-        Set<String> highBandSsids = new HashSet<>();
-        Map<String, Set<String>> twoFourBssidsBySsid = new HashMap<>();
+        Set<String> preferredBandSsids = new HashSet<>();
+        Map<String, Set<String>> suppressedBssidsBySsid = new HashMap<>();
 
         for (Object detail : source) {
             ScanResult sr = getScanResult(detail);
@@ -345,39 +363,41 @@ public class HookEntry implements IXposedHookLoadPackage {
                 continue;
             }
             seenSsids.add(sr.SSID);
-            if (sr.frequency >= 4900) {
+            if (isPreferredBand(sr.frequency, ignore6Ghz)) {
                 if (!requireStrong || sr.level >= MIN_HIGH_BAND_RSSI_DBM) {
-                    highBandSsids.add(sr.SSID);
+                    preferredBandSsids.add(sr.SSID);
                 }
-            } else if (sr.frequency > 0 && sr.BSSID != null && !sr.BSSID.isEmpty()) {
-                twoFourBssidsBySsid
+            } else if (isSuppressedBand(sr.frequency, ignore6Ghz)
+                    && sr.BSSID != null && !sr.BSSID.isEmpty()) {
+                suppressedBssidsBySsid
                         .computeIfAbsent(sr.SSID, k -> new LinkedHashSet<>())
                         .add(sr.BSSID.toLowerCase(Locale.US));
             }
         }
 
         for (String ssid : seenSsids) {
-            Set<String> twoFourBssids = twoFourBssidsBySsid.get(ssid);
-            if (highBandSsids.contains(ssid) && twoFourBssids != null && !twoFourBssids.isEmpty()) {
-                suppressed24GhzBySsid.put(ssid, new LinkedHashSet<>(twoFourBssids));
+            Set<String> suppressed = suppressedBssidsBySsid.get(ssid);
+            if (preferredBandSsids.contains(ssid) && suppressed != null && !suppressed.isEmpty()) {
+                suppressed24GhzBySsid.put(ssid, new LinkedHashSet<>(suppressed));
             } else {
                 suppressed24GhzBySsid.remove(ssid);
             }
         }
 
-        if (highBandSsids.isEmpty()) {
+        if (preferredBandSsids.isEmpty()) {
             return;
         }
 
         int removed = 0;
         if (filtered != null) {
-            removed += remove24GhzEntries(filtered, highBandSsids);
+            removed += removeSuppressedEntries(filtered, preferredBandSsids, ignore6Ghz);
         }
         if (connectable != null) {
-            remove24GhzEntries(connectable, highBandSsids);
+            removeSuppressedEntries(connectable, preferredBandSsids, ignore6Ghz);
         }
         if (removed > 0) {
-            log("Filtered out " + removed + " 2.4GHz BSSID(s) for SSIDs with 5GHz/6GHz available");
+            log("Filtered out " + removed + (ignore6Ghz ? " 2.4GHz/6GHz" : " 2.4GHz")
+                    + " BSSID(s) for SSIDs with " + (ignore6Ghz ? "5GHz" : "5GHz/6GHz") + " available");
         }
     }
 
@@ -439,12 +459,12 @@ public class HookEntry implements IXposedHookLoadPackage {
         return s;
     }
 
-    private static int remove24GhzEntries(List<?> list, Set<String> highBandSsids) {
+    private static int removeSuppressedEntries(List<?> list, Set<String> preferredBandSsids, boolean ignore6Ghz) {
         int removed = 0;
         Iterator<?> it = list.iterator();
         while (it.hasNext()) {
             ScanResult sr = getScanResult(it.next());
-            if (sr != null && sr.frequency > 0 && sr.frequency < 4900 && highBandSsids.contains(sr.SSID)) {
+            if (sr != null && isSuppressedBand(sr.frequency, ignore6Ghz) && preferredBandSsids.contains(sr.SSID)) {
                 it.remove();
                 removed++;
             }
