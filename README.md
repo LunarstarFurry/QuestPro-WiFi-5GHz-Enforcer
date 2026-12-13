@@ -25,6 +25,8 @@ Open **Quest Pro Wi-Fi 5GHz Enforcer** from your app launcher or Vector's module
 - **Require Strong 5GHz/6GHz Signal (>= -75 dBm)** (default: On)
 - **Ignore 6GHz (Prefer 5GHz Only)** (default: Off) — hides 6GHz BSSIDs when a 5GHz BSSID exists for the same SSID (6GHz-only networks still connect).
 
+Toggles apply live on the next Wi-Fi scan/reconnect without rebooting (toggle Wi-Fi Off → On to switch bands right away).
+
 ## Safety
 
 - Does not touch `/persist`, `/boot`, `/vendor`, or `/system`.
@@ -44,6 +46,8 @@ Open **Quest Pro Wi-Fi 5GHz Enforcer** from your app launcher or Vector's module
      adb shell su -c "/data/adb/lspd/cli modules enable com.lunarstar.qprowifi5ghz"
      ```
 3. Reboot and re-apply Singularity temp root (which performs a soft-reboot so `system_server` loads Vector).
+
+**Updating:** Install the new APK over the existing one (`adb install -r`) and reboot + re-apply Singularity—your Vector scope and settings are preserved.
 
 ## Verification
 
